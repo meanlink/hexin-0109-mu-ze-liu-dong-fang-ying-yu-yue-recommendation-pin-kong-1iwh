@@ -1,7 +1,8 @@
 """Rank accessible nearby sessions and diversify a household's candidate choices."""
 from collections import Counter
+import json
 
-from domain import audience, budget, sessions
+from domain import audience, budget, scales, sessions
 from domain.sessions import error, integer, pick, token
 
 BATCH_TTL = 100
@@ -27,23 +28,51 @@ def attraction(home, event, interests, now):
 
 
 def shortlist(items, limit):
-    remaining = list(items)
+    # Lightweight records keep the greedy adjusted-key hot loop off sqlite3.Row
+    # indexing while preserving the original greedy selection exactly.
+    records = [
+        {"row": event, "base": value, "venue": event["venue"],
+         "activity": event["activity"], "starts": event["starts"],
+         "screening": event["screening"]}
+        for event, value in items
+    ]
+    remaining = records
     ordered = []
     activities, venues = Counter(), Counter()
     while remaining and len(ordered) < limit:
-        def adjusted(pair):
-            row, base = pair
-            return (-(base - 55 * venues[row["venue"]] - 36 * activities[row["activity"]]),
-                    row["starts"], row["screening"])
-
-        event, value = min(remaining, key=adjusted)
-        remaining.remove((event, value))
-        if venues[event["venue"]] >= 2 or activities[event["activity"]] >= 2:
+        best_index = 0
+        best_key = None
+        for index, record in enumerate(remaining):
+            key = (
+                -(record["base"] - 55 * venues[record["venue"]] - 36 * activities[record["activity"]]),
+                record["starts"], record["screening"],
+            )
+            if best_key is None or key < best_key:
+                best_key, best_index = key, index
+        chosen = remaining.pop(best_index)
+        if venues[chosen["venue"]] >= 2 or activities[chosen["activity"]] >= 2:
+            # Diversity cap: the picked row is consumed/removed but not listed.
             continue
-        ordered.append((event, value))
-        venues.update((event["venue"],))
-        activities.update((event["activity"],))
+        ordered.append((chosen["row"], chosen["base"]))
+        venues.update((chosen["venue"],))
+        activities.update((chosen["activity"],))
     return ordered
+
+
+def frozen_or_live_combo(conn, saved, candidates, remaining, *, freeze=False):
+    """Return the issued joint-send combination, pinning it on first issuance."""
+    row = conn.execute("SELECT combo_json FROM batch_send_sets WHERE batch=?",
+                       (saved["batch"],)).fetchone()
+    if row is not None:
+        return json.loads(row["combo_json"]), True
+    combo = compatible_preview(candidates, remaining["allowed_now"]) if remaining else []
+    if freeze:
+        conn.execute(
+            "INSERT INTO batch_send_sets(batch,combo_json,frozen_at) VALUES(?,?,?)",
+            (saved["batch"], json.dumps(combo, ensure_ascii=False, separators=(",", ":")), sessions.now()),
+        )
+        return combo, True
+    return combo, False
 
 
 def compatible_preview(candidates, allowance):
@@ -63,7 +92,7 @@ def compatible_preview(candidates, allowance):
     return [entry["screening"] for entry in proposed]
 
 
-def historic(conn, saved, *, exclusion=None):
+def historic(conn, saved, *, exclusion=None, freeze_combo=False):
     options = conn.execute("""
         SELECT s.screening,s.title,s.programme,s.venue,s.activity,s.starts,s.ends,o.relevance
         FROM invitation_options o JOIN screenings s ON s.screening=o.screening
@@ -74,7 +103,11 @@ def historic(conn, saved, *, exclusion=None):
     problem, grant = audience.eligible(conn, saved["household"], saved["channel"], now)
     remaining = None
     if problem is None:
-        if grant["revision"] != saved["consent_revision"] or home["revision"] != saved["household_revision"]:
+        if grant["revision"] != saved["consent_revision"]:
+            problem = "batch_profile_changed"
+        elif home["revision"] != saved["household_revision"] and not audience.batch_preferences_equivalent(
+            conn, saved, home,
+        ):
             problem = "batch_profile_changed"
         elif now >= saved["expires_at"]:
             problem = "batch_expired"
@@ -82,15 +115,19 @@ def historic(conn, saved, *, exclusion=None):
             remaining = budget.balance(conn, home, grant, now)
             if not remaining["allowed_now"]:
                 problem = "fatigue_exhausted"
+    attempt_rows = budget.consumed(conn, saved["household"], now) if problem is None else []
     candidates = [] if problem else [
         dict(row) for row in options if row["starts"] - now >= budget.LEAD_SECONDS
-        and budget.duplicate(conn, home, row, now) is None
+        and budget.duplicate(conn, home, row, now, rows=attempt_rows) is None
     ]
+    combo, combo_frozen = frozen_or_live_combo(
+        conn, saved, candidates, remaining, freeze=freeze_combo,
+    ) if remaining is not None else ([], False)
     return {"batch": saved["batch"], "household": saved["household"], "channel": saved["channel"],
             "expires_at": saved["expires_at"], "status": "ready" if candidates else "hold",
             "restriction": problem or (None if candidates else "no_eligible_screenings"),
             "remaining": remaining, "candidates": candidates, "excluded": exclusion or {},
-            "coherent_send_set": compatible_preview(candidates, remaining["allowed_now"]) if remaining else []}
+            "coherent_send_set": combo, "issued_send_set": combo, "send_set_pinned": combo_frozen}
 
 
 def recommend(conn, body, role):
@@ -117,23 +154,32 @@ def recommend(conn, body, role):
         return {"batch": batch_ref, "household": household, "channel": channel, "remaining": cap,
                 "status": "hold", "restriction": "fatigue_exhausted", "candidates": []}
     preferences = dict(conn.execute("SELECT activity,affinity FROM interest_topics WHERE household=?", (household,)))
+    batch_fingerprint = scales.ordinal_fingerprint(preferences)
     candidates = []
     exclusions = Counter()
+    attempt_rows = budget.consumed(conn, household, now)
     for event in sessions.opportunities(conn, now + budget.LEAD_SECONDS, now + horizon * budget.DAY):
-        issue = excluded(home, event) or budget.duplicate(conn, home, event, now)
+        issue = excluded(home, event) or budget.duplicate(conn, home, event, now, rows=attempt_rows)
         if issue:
             exclusions[issue] += 1
         else:
             candidates.append((event, attraction(home, event, preferences, now)))
     expires_at = min(now + BATCH_TTL, grant["ends"])
-    conn.execute("INSERT INTO recommendation_batches VALUES(?,?,?,?,?,?,?,?,?)", (
+    conn.execute("""
+        INSERT INTO recommendation_batches(
+            batch,household,household_revision,channel,consent_revision,issued_at,
+            expires_at,horizon_days,result_limit,ordinal_fingerprint)
+        VALUES(?,?,?,?,?,?,?,?,?,?)
+    """, (
         batch_ref, household, home["revision"], channel, grant["revision"], now, expires_at, horizon, limit,
+        batch_fingerprint,
     ))
+    ranked = shortlist(candidates, limit)
     conn.executemany("INSERT INTO invitation_options VALUES(?,?,?,?,?)", [
         (batch_ref, row["screening"], row["revision"], rank, score)
-        for rank, (row, score) in enumerate(shortlist(candidates, limit), 1)
+        for rank, (row, score) in enumerate(ranked, 1)
     ])
-    return historic(conn, budget.batch(conn, batch_ref), exclusion=dict(exclusions))
+    return historic(conn, budget.batch(conn, batch_ref), exclusion=dict(exclusions), freeze_combo=True)
 
 
 def saved_batch(conn, body, role):

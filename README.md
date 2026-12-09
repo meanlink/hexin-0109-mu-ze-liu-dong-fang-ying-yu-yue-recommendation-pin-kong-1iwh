@@ -12,6 +12,19 @@
 
 项目提供供应商交接与回执接口，演示环境使用合成家庭和供应商回执。
 
+## 调研分制迁移与批次稳定性
+
+社区切换调研分制后，家庭以等价分制重新登记（`set-household-preferences` 带 `score_scale`，
+支持 `LEGACY-100` 与 `SURVEY-5` 及常用别名）。系统按相对喜好次序指纹判定等价重登记：
+原候选批的位次顺序、冻结的 `coherent_send_set` 合发组合与供应商交接回读均保持不变；
+真正颠倒喜好的更正仍会使旧批返回 `batch_profile_changed`。
+
+中途更正喜好时调用 `correct-preferences`（或只读的 `review-batch-slots`）：已留额的
+首位固定绑定原邀请、不换人，其余空位逐槽给出 `sendable` 与原因码。480 场放映下候选生成
+P95 在 200 毫秒以内。`archive-batch` 把批次写为带 `.prev` 旧版保留的原子 JSON 工件，
+写入中断后重开仍读到上一份完整旧版，重试同批号不新增空位。详见
+[调研分制迁移与批次冻结](docs/preference-scale.md)。
+
 ## 启动与演示
 
 Python 3.11.2 直接运行。

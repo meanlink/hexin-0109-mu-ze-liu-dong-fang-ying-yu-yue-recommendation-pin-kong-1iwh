@@ -1,5 +1,15 @@
 """Invitation screening, delivery permissions and provider receipt commands."""
-from domain import audience, budget, cancellations, delivery, recommending, sessions
+from domain import (
+    audience,
+    batch_archive,
+    budget,
+    cancellations,
+    delivery,
+    lifecycle,
+    recommending,
+    scales,
+    sessions,
+)
 
 ADMIN = {"admin"}
 STAFF = {"admin", "operator"}
@@ -13,7 +23,16 @@ OPERATIONS = {
     "record-venue-cancellation-notice": (cancellations.complete, STAFF),
     "screening-cancellation-triage": (cancellations.read, STAFF),
     "screening-card": (sessions.programme_card, ALL),
+    "score-scales": (scales.describe, ALL),
+    "survey-scales": (scales.describe, ALL),
     "set-household-preferences": (audience.profile, STAFF),
+    "reregister-household-preferences": (audience.profile, STAFF),
+    "re-register-household-preferences": (audience.profile, STAFF),
+    "set-household-score-scale": (audience.set_score_scale, STAFF),
+    "switch-survey-scale": (audience.set_score_scale, STAFF),
+    "set-survey-scale": (audience.set_score_scale, STAFF),
+    "register-score-scale": (audience.set_score_scale, STAFF),
+    "migrate-household-scale": (audience.set_score_scale, STAFF),
     "add-channel-consent": (audience.consent, STAFF),
     "withdraw-channel-consent": (audience.withdraw, STAFF),
     "household-card": (audience.household_card, STAFF),
@@ -21,6 +40,20 @@ OPERATIONS = {
     "reserve-invitation": (budget.reserve, STAFF),
     "recommend-tour": (recommending.recommend, STAFF),
     "recommendation-batch": (recommending.saved_batch, STAFF),
+    "correct-preferences": (lifecycle.correct_preferences, STAFF),
+    "correct-household-preferences": (lifecycle.correct_preferences, STAFF),
+    "amend-household-preferences": (lifecycle.correct_preferences, STAFF),
+    "revise-household-preferences": (lifecycle.correct_preferences, STAFF),
+    "review-batch-slots": (lifecycle.slot_review_command, STAFF),
+    "reassess-batch-slots": (lifecycle.slot_review_command, STAFF),
+    "batch-slot-review": (lifecycle.slot_review_command, STAFF),
+    "slot-review": (lifecycle.slot_review_command, STAFF),
+    "reconcile-batch-slots": (lifecycle.slot_review_command, STAFF),
+    "archive-batch": (batch_archive.archive_batch, STAFF),
+    "batch-archive": (batch_archive.archive_batch, STAFF),
+    "save-batch-artifact": (batch_archive.archive_batch, STAFF),
+    "persist-batch": (batch_archive.archive_batch, STAFF),
+    "export-batch": (batch_archive.archive_batch, STAFF),
     "start-provider-handoff": (delivery.offer, STAFF),
     "stop-reserved-invite": (delivery.reservation_stop, STAFF),
     "record-provider-receipt": (delivery.receipt, STAFF),
@@ -32,4 +65,7 @@ NO_REPLAY = {
     "screening-card", "household-card", "current-fatigue-budget", "reserve-invitation",
     "recommend-tour", "recommendation-batch", "start-provider-handoff", "invitation-trace",
     "review-provider-outbox", "screening-cancellation-triage",
+    "score-scales", "survey-scales",
+    "review-batch-slots", "reassess-batch-slots", "batch-slot-review", "slot-review",
+    "reconcile-batch-slots",
 }

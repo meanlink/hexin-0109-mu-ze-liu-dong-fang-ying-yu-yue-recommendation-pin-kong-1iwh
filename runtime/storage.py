@@ -9,6 +9,12 @@ from runtime.errors import BusinessError
 BASE = Path(__file__).resolve().parents[1]
 DOMAIN = BASE / "domain"
 
+# Schema migrations are applied once per database file per process.  The
+# metadata table makes the on-disk state authoritative; this cache only avoids
+# re-opening a write transaction and re-checking every migration on each
+# short-lived command connection (important for the 480-screening p95 budget).
+_INITIALIZED_PATHS = set()
+
 
 def location():
     return Path(os.environ.get("SERVICE_DATABASE", "./data/service.sqlite3"))
@@ -56,15 +62,20 @@ def initialize(conn):
 
 def connect(path=None):
     path = Path(path) if path is not None else location()
-    if str(path) != ":memory:":
+    memory = str(path) == ":memory:"
+    if not memory:
         path.parent.mkdir(parents=True, exist_ok=True)
+    cache_key = None if memory else str(path.resolve())
     conn = sqlite3.connect(path, timeout=8)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA busy_timeout=8000")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA journal_mode=WAL")
-        initialize(conn)
+        if cache_key is None or cache_key not in _INITIALIZED_PATHS:
+            initialize(conn)
+            if cache_key is not None:
+                _INITIALIZED_PATHS.add(cache_key)
     except BaseException:
         conn.close()
         raise

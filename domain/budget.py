@@ -34,17 +34,32 @@ def balance(conn, profile, grant, timestamp, *, exclude=""):
     return {**amounts, "allowed_now": min(amounts.values()), "local_day_start": day, "rolling_week_start": week_start}
 
 
-def duplicate(conn, profile, screening, timestamp, *, exclude=""):
+def duplicate(conn, profile, screening, timestamp, *, exclude="", rows=None):
     today = local_day(timestamp, profile["utc_offset_mins"])
-    for row in consumed(conn, profile["household"], timestamp, exclude=exclude):
+    if rows is None:
+        rows = consumed(conn, profile["household"], timestamp, exclude=exclude)
+    overlapping = [
+        row for row in rows
+        if row["screening"] != screening["screening"]
+        and row["show_start"] < screening["ends"] and row["show_end"] > screening["starts"]
+    ]
+    for row in rows:
         if row["screening"] == screening["screening"]:
             return "screening_duplicate"
         if row["programme"] == screening["programme"] and row["charged_at"] >= today:
             return "programme_already_invited"
-        if row["show_start"] < screening["ends"] and row["show_end"] > screening["starts"]:
-            current = sessions.show(conn, row["screening"])
-            if current["status"] == "announced":
-                return "household_show_overlap"
+    if overlapping:
+        # Batch-load current statuses instead of one show lookup per attempt.
+        names = [row["screening"] for row in overlapping]
+        placeholders = ",".join("?" for _ in names)
+        statuses = {
+            row["screening"]: row["status"]
+            for row in conn.execute(
+                f"SELECT screening,status FROM screenings WHERE screening IN ({placeholders})", names,
+            ).fetchall()
+        }
+        if any(statuses.get(name) == "announced" for name in names):
+            return "household_show_overlap"
     return None
 
 
